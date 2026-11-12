@@ -35,6 +35,10 @@ HISTORY
 
   ++ Bugfixes:
 
+  2026-11-12: Maksims Matjakubovs
+  * httpd: fix NULL pointer access for HTTP/0.9 requests to custom files
+    with header included that are read through fs_read_custom()
+
   2026-11-26: Julio Fort
   * ppp: lcp: do not overflow the Configure-Nak buffer in lcp_reqci()
     (bug #68801)
