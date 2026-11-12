@@ -21,6 +21,9 @@ HISTORY
     handlers with exact or prefix routes, query/form parameters, buffered
     responses with custom headers or chunked encoding)
 
+  2026-11-12: Maksims Matjakubovs
+  * contrib/examples/httpd: add rest_example (LWIP_HTTPD_EXAMPLE_REST)
+
   ++ Bugfixes:
 
   2026-11-12: Maksims Matjakubovs
