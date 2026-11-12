@@ -12,6 +12,10 @@ HISTORY
   * httpd: add LWIP_HTTPD_CGI_DECODE_PARAMS to percent-decode CGI parameter
     names and values before they are passed to the CGI handlers
 
+  2026-11-12: Maksims Matjakubovs
+  * contrib/addons/httpd_rest: add a parser for URL query strings and
+    application/x-www-form-urlencoded bodies (http_rest_query_parse())
+
   ++ Bugfixes:
 
   2026-11-12: Maksims Matjakubovs
