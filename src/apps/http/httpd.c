@@ -642,6 +642,14 @@ http_close_or_abort_conn(struct altcp_pcb *pcb, struct http_state *hs, u8_t abor
   err_t err;
   LWIP_DEBUGF(HTTPD_DEBUG, ("Closing connection %p\n", (void *)pcb));
 
+#if LWIP_HTTPD_SUPPORT_WEBSOCKET
+  if ((hs != NULL) && (hs->ws != NULL) && httpd_ws_tx_busy(hs->ws)) {
+    /* queued data references memory of the application that is released
+       below: do not keep sending it */
+    abort_conn = 1;
+  }
+#endif /* LWIP_HTTPD_SUPPORT_WEBSOCKET */
+
   http_state_close_post(hs);
 
   altcp_arg(pcb, NULL);

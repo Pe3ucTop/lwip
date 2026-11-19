@@ -13,6 +13,10 @@ HISTORY
     lwip/apps/httpd_ws.h), design after the httpd WebSocket support by
     Sakari Kapanen and lujji/esp-httpd
 
+  2026-11-19: Maksims Matjakubovs
+  * httpd_ws: add httpd_ws_send_pbuf() (LWIP_HTTPD_WS_TX_PBUF) to send a pbuf chain without
+    copying the payload
+
   ++ Bugfixes:
 
   2026-11-26: Julio Fort

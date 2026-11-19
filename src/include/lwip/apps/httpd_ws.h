@@ -199,6 +199,9 @@ void  httpd_ws_set_basic_auth(const char *username, const char *password);
 err_t httpd_ws_write(struct altcp_pcb *pcb, const u8_t *data, u32_t len, u8_t opcode);
 err_t httpd_ws_write_fragment(struct altcp_pcb *pcb, const u8_t *data, u32_t len,
                               u8_t opcode, u8_t fin);
+#if LWIP_HTTPD_WS_TX_PBUF
+err_t httpd_ws_send_pbuf(struct altcp_pcb *pcb, u8_t opcode, struct pbuf *p);
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
 err_t httpd_ws_broadcast(const u8_t *data, u32_t len, u8_t opcode);
 err_t httpd_ws_broadcast_uri(const char *uri, const u8_t *data, u32_t len, u8_t opcode);
 err_t httpd_ws_ping(struct altcp_pcb *pcb, const u8_t *payload, u16_t len);

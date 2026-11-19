@@ -76,6 +76,7 @@
 #define WS_OPCODE_MASK          0x0F
 #define WS_MASK_BIT             0x80
 #define WS_IS_CONTROL(op)       (((op) & 0x08) != 0)
+#define WS_TX_MIN_FRAGMENT      64 /* do not split off smaller frames */
 
 static const char ws_response_101[] =
   "HTTP/1.1 101 Switching Protocols" WS_CRLF
@@ -102,6 +103,16 @@ static const char ws_response_426[] =
 static const char ws_response_503[] =
   "HTTP/1.1 503 Service Unavailable" WS_CRLF
   "Content-Length: 0" WS_CRLF "Connection: close" WS_CRLF WS_CRLF;
+
+#if LWIP_HTTPD_WS_TX_PBUF
+/** A pbuf (chain) whose payload is referenced by data queued in TCP */
+struct ws_hold {
+  struct ws_hold *next;
+  struct pbuf *p;
+  u32_t end;       /* tx_queued after the last byte that references p */
+  u8_t complete;   /* all of p has been queued (end is valid) */
+};
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
 
 /** Per-connection state */
 struct httpd_ws_conn {
@@ -142,6 +153,16 @@ struct httpd_ws_conn {
   u8_t close_polls;
   u8_t tx_frag_open;         /* fragmented message being sent */
   u8_t tx_broken;            /* partial frame queued, stream unusable */
+#if LWIP_HTTPD_WS_TX_PBUF
+  u32_t tx_queued;           /* bytes handed to altcp_write() so far */
+  u32_t tx_acked;            /* bytes acknowledged by the peer so far */
+  struct ws_hold *hold_head; /* pbufs referenced by unacknowledged data */
+  struct ws_hold *hold_tail;
+  struct ws_hold *pend;      /* message still being split into frames */
+  u16_t pend_off;            /* bytes of pend already queued */
+  u8_t pend_opcode;
+  u8_t pend_first;
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
 #if LWIP_HTTPD_WS_SERVER_PING_ENABLE
   u8_t idle_polls;
   u8_t ping_pending;
@@ -188,20 +209,17 @@ ws_find(const struct altcp_pcb *pcb)
 /*---------------------------------------------------------------------------*/
 /* transmit */
 
-/** Queue one frame. Either the whole frame is queued or nothing (ERR_MEM:
- * not enough send buffer, try again later). */
-static err_t
-ws_send_frame(struct httpd_ws_conn *ws, u8_t b0, const u8_t *data, u32_t len)
-{
-  u8_t hdr[10];
-  u16_t hdr_len;
-  u16_t sndbuf;
-  u16_t mss;
-  err_t err;
+#if LWIP_HTTPD_WS_TX_PBUF
+#define WS_TX_ACCOUNT(ws, n) ((ws)->tx_queued += (u32_t)(n))
+#else
+#define WS_TX_ACCOUNT(ws, n)
+#endif
 
-  if (ws->tx_broken) {
-    return ERR_CLSD;
-  }
+/** Build a server frame header (no mask). @return header length (2, 4 or 10) */
+static u16_t
+ws_build_header(u8_t *hdr, u8_t b0, u32_t len)
+{
+  u16_t hdr_len;
   hdr[0] = b0;
   if (len < 126) {
     hdr[1] = (u8_t)len;
@@ -223,6 +241,24 @@ ws_send_frame(struct httpd_ws_conn *ws, u8_t b0, const u8_t *data, u32_t len)
     hdr[9] = (u8_t)len;
     hdr_len = 10;
   }
+  return hdr_len;
+}
+
+/** Queue one frame. Either the whole frame is queued or nothing (ERR_MEM:
+ * not enough send buffer, try again later). The payload is copied. */
+static err_t
+ws_send_frame(struct httpd_ws_conn *ws, u8_t b0, const u8_t *data, u32_t len)
+{
+  u8_t hdr[10];
+  u16_t hdr_len;
+  u16_t sndbuf;
+  u16_t mss;
+  err_t err;
+
+  if (ws->tx_broken) {
+    return ERR_CLSD;
+  }
+  hdr_len = ws_build_header(hdr, b0, len);
 
   /* All-or-nothing: a frame header without its payload would corrupt the
      stream, so check the send buffer and queue length first. */
@@ -243,6 +279,7 @@ ws_send_frame(struct httpd_ws_conn *ws, u8_t b0, const u8_t *data, u32_t len)
   if (err != ERR_OK) {
     return err; /* nothing queued */
   }
+  WS_TX_ACCOUNT(ws, hdr_len);
   if (len > 0) {
     err = altcp_write(ws->pcb, data, (u16_t)len, TCP_WRITE_FLAG_COPY);
     if (err != ERR_OK) {
@@ -252,10 +289,172 @@ ws_send_frame(struct httpd_ws_conn *ws, u8_t b0, const u8_t *data, u32_t len)
       ws->tx_broken = 1;
       return ERR_CLSD;
     }
+    WS_TX_ACCOUNT(ws, len);
   }
   altcp_output(ws->pcb);
   return ERR_OK;
 }
+
+#if LWIP_HTTPD_WS_TX_PBUF
+/* Queue units (altcp_sndqueuelen()) that tcp_write() without COPY uses for
+ * one MSS-sized piece: a header pbuf and a ROM pbuf. */
+#define WS_TX_UNITS_PER_SEG 2
+
+/** Number of payload bytes (at most max_bytes) of p, starting at off, that
+ * can be queued without COPY within queue_units. */
+static u16_t
+ws_pbuf_fit(const struct pbuf *p, u16_t off, u16_t max_bytes, u16_t mss, u16_t queue_units)
+{
+  u16_t fit = 0;
+  u16_t units = queue_units;
+
+  while ((p != NULL) && (off >= p->len)) {
+    off = (u16_t)(off - p->len);
+    p = p->next;
+  }
+  while ((p != NULL) && (fit < max_bytes)) {
+    u16_t piece = (u16_t)(p->len - off);
+    u16_t segs;
+    if (piece > (u16_t)(max_bytes - fit)) {
+      piece = (u16_t)(max_bytes - fit);
+    }
+    if (piece > 0) {
+      segs = (u16_t)(((u32_t)piece + mss - 1) / mss);
+      if ((u32_t)segs * WS_TX_UNITS_PER_SEG > units) {
+        u16_t can = (u16_t)(units / WS_TX_UNITS_PER_SEG);
+        fit = (u16_t)(fit + (u16_t)((u32_t)can * mss));
+        if (fit > max_bytes) {
+          fit = max_bytes;
+        }
+        return fit;
+      }
+      units = (u16_t)(units - segs * WS_TX_UNITS_PER_SEG);
+      fit = (u16_t)(fit + piece);
+    }
+    off = 0;
+    p = p->next;
+  }
+  return fit;
+}
+
+/** Queue one frame whose payload is bytes [off, off + len) of the chain p,
+ * referenced (not copied). The caller has checked the room with
+ * ws_pbuf_fit(). Only the header is copied. */
+static err_t
+ws_send_pbuf_frame(struct httpd_ws_conn *ws, u8_t b0, const struct pbuf *p, u16_t off, u16_t len)
+{
+  u8_t hdr[10];
+  u16_t hdr_len = ws_build_header(hdr, b0, len);
+  u16_t left = len;
+  err_t err;
+
+  if (ws->tx_broken) {
+    return ERR_CLSD;
+  }
+  if (altcp_sndbuf(ws->pcb) < (u16_t)(hdr_len + len)) {
+    return ERR_MEM;
+  }
+  err = altcp_write(ws->pcb, hdr, hdr_len,
+                    (u8_t)(TCP_WRITE_FLAG_COPY | ((len > 0) ? TCP_WRITE_FLAG_MORE : 0)));
+  if (err != ERR_OK) {
+    return err; /* nothing queued */
+  }
+  WS_TX_ACCOUNT(ws, hdr_len);
+  while ((p != NULL) && (off >= p->len)) {
+    off = (u16_t)(off - p->len);
+    p = p->next;
+  }
+  while ((left > 0) && (p != NULL)) {
+    u16_t piece = (u16_t)(p->len - off);
+    if (piece > left) {
+      piece = left;
+    }
+    if (piece > 0) {
+      err = altcp_write(ws->pcb, &((const u8_t *)p->payload)[off], piece,
+                        (u8_t)((piece < left) ? TCP_WRITE_FLAG_MORE : 0));
+      if (err != ERR_OK) {
+        LWIP_DEBUGF(HTTPD_DEBUG, ("httpd_ws: payload write failed (%d), closing\n", (int)err));
+        ws->tx_broken = 1;
+        return ERR_CLSD;
+      }
+      WS_TX_ACCOUNT(ws, piece);
+      left = (u16_t)(left - piece);
+    }
+    off = 0;
+    p = p->next;
+  }
+  LWIP_ASSERT("chain shorter than frame", left == 0);
+  altcp_output(ws->pcb);
+  return ERR_OK;
+}
+
+/** Release the pbufs whose data has been acknowledged */
+static void
+ws_hold_release(struct httpd_ws_conn *ws)
+{
+  struct ws_hold *h;
+  while (((h = ws->hold_head) != NULL) && h->complete &&
+         ((s32_t)(ws->tx_acked - h->end) >= 0)) {
+    ws->hold_head = h->next;
+    if (ws->hold_head == NULL) {
+      ws->hold_tail = NULL;
+    }
+    pbuf_free(h->p);
+    mem_free(h);
+  }
+}
+
+/** Queue as many frames of the pending message as currently fit */
+static void
+ws_tx_pump(struct httpd_ws_conn *ws)
+{
+  while ((ws->pend != NULL) && !ws->closing && !ws->tx_broken) {
+    struct ws_hold *h = ws->pend;
+    u16_t remaining = (u16_t)(h->p->tot_len - ws->pend_off);
+    u16_t sndbuf = altcp_sndbuf(ws->pcb);
+    u16_t mss = altcp_mss(ws->pcb);
+    u16_t qlen = altcp_sndqueuelen(ws->pcb);
+    u16_t units;
+    u16_t chunk;
+    u8_t b0;
+    err_t err;
+
+    if (mss == 0) {
+      mss = 1;
+    }
+    if (qlen >= LWIP_HTTPD_WS_TX_PBUF_QUEUELEN) {
+      return;
+    }
+    units = (u16_t)(LWIP_HTTPD_WS_TX_PBUF_QUEUELEN - qlen);
+    if (units < 2) {
+      return;
+    }
+    units = (u16_t)(units - 1); /* header */
+    if (sndbuf < 4) {
+      return;
+    }
+    chunk = (remaining < (u16_t)(sndbuf - 4)) ? remaining : (u16_t)(sndbuf - 4);
+    chunk = ws_pbuf_fit(h->p, ws->pend_off, chunk, mss, units);
+    if ((chunk < remaining) && ((chunk == 0) || (chunk < WS_TX_MIN_FRAGMENT))) {
+      return; /* wait for acknowledgements */
+    }
+    b0 = (u8_t)(((chunk == remaining) ? WS_FIN : 0) |
+                (ws->pend_first ? ws->pend_opcode : WS_OPCODE_CONT));
+    err = ws_send_pbuf_frame(ws, b0, h->p, ws->pend_off, chunk);
+    if (err != ERR_OK) {
+      return; /* ERR_MEM: later; otherwise tx_broken is set */
+    }
+    ws->pend_off = (u16_t)(ws->pend_off + chunk);
+    ws->pend_first = 0;
+    if (ws->pend_off == h->p->tot_len) {
+      h->end = ws->tx_queued;
+      h->complete = 1;
+      ws->pend = NULL;
+      ws->tx_frag_open = 0;
+    }
+  }
+}
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
 
 static err_t
 ws_send_close(struct httpd_ws_conn *ws, u16_t code, const u8_t *reason, u16_t reason_len)
@@ -951,6 +1150,9 @@ httpd_ws_handshake(struct altcp_pcb *pcb, const char *uri,
     return WS_REJECT(pcb, ws_response_503);
   }
   altcp_output(pcb);
+#if LWIP_HTTPD_WS_TX_PBUF
+  ws->tx_queued = rsp_len; /* the 101 response is acknowledged, too */
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
 
   ws->next = ws_conns;
   ws_conns = ws;
@@ -979,6 +1181,9 @@ httpd_ws_poll(struct httpd_ws_conn *ws)
   if (ws->tx_broken) {
     return ERR_ABRT;
   }
+#if LWIP_HTTPD_WS_TX_PBUF
+  ws_tx_pump(ws);
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
   if (ws->closing) {
     ws->close_polls++;
     if (ws->close_polls >= LWIP_HTTPD_WS_CLOSE_TIMEOUT_POLLS) {
@@ -1005,10 +1210,27 @@ httpd_ws_poll(struct httpd_ws_conn *ws)
   return ERR_OK;
 }
 
+u8_t
+httpd_ws_tx_busy(const struct httpd_ws_conn *ws)
+{
+#if LWIP_HTTPD_WS_TX_PBUF
+  LWIP_ASSERT("ws != NULL", ws != NULL);
+  return (u8_t)((ws->hold_head != NULL) && ((s32_t)(ws->tx_queued - ws->tx_acked) > 0));
+#else
+  LWIP_UNUSED_ARG(ws);
+  return 0;
+#endif
+}
+
 void
 httpd_ws_sent(struct httpd_ws_conn *ws, u16_t len)
 {
   LWIP_ASSERT("ws != NULL", ws != NULL);
+#if LWIP_HTTPD_WS_TX_PBUF
+  ws->tx_acked += len;
+  ws_hold_release(ws);
+  ws_tx_pump(ws);
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
   if (!ws->closing && !ws->tx_broken && (ws->handler->sent_cb != NULL)) {
     ws->handler->sent_cb(ws->pcb, ws->handler->user_ctx, len);
   }
@@ -1044,6 +1266,14 @@ httpd_ws_free(struct httpd_ws_conn *ws)
   if (ws->rx_buf != NULL) {
     mem_free(ws->rx_buf);
   }
+#if LWIP_HTTPD_WS_TX_PBUF
+  while (ws->hold_head != NULL) {
+    struct ws_hold *hd = ws->hold_head;
+    ws->hold_head = hd->next;
+    pbuf_free(hd->p);
+    mem_free(hd);
+  }
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
   LWIP_MEMPOOL_FREE(HTTPD_WS_CONN, ws);
 }
 
@@ -1151,6 +1381,11 @@ httpd_ws_write_fragment(struct altcp_pcb *pcb, const u8_t *data, u32_t len,
   if (ws->closing) {
     return ERR_CLSD;
   }
+#if LWIP_HTTPD_WS_TX_PBUF
+  if (ws->pend != NULL) {
+    return ERR_INPROGRESS; /* a pbuf message is being sent */
+  }
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
   if (ws->tx_frag_open) {
     if (opcode != WS_OPCODE_CONT) {
       return ERR_VAL;
@@ -1164,6 +1399,82 @@ httpd_ws_write_fragment(struct altcp_pcb *pcb, const u8_t *data, u32_t len,
   }
   return err;
 }
+
+#if LWIP_HTTPD_WS_TX_PBUF
+/**
+ * @ingroup httpd_ws
+ * Send a message held in a pbuf chain without copying the payload.
+ * Only the frame header is copied; the payload of every pbuf is passed to TCP
+ * by reference (altcp_write() without TCP_WRITE_FLAG_COPY) and stays
+ * referenced until the peer has acknowledged it. A message larger than the
+ * current send buffer is split into several frames (RFC 6455 5.4) and sent
+ * as acknowledgements free space.
+ *
+ * Ownership: on ERR_OK the caller's reference to p is handed over to this
+ * module (call pbuf_ref() first to keep using p). p is freed with
+ * pbuf_free() once the peer has acknowledged all of its data, or when the
+ * connection ends. The payload must not be modified until then. On any
+ * error nothing was queued and the caller still owns p. A custom pbuf
+ * (pbuf_alloced_custom()) lets the application learn when its memory is
+ * free again. With altcp_tls the data is copied by the TLS layer, but p is
+ * still held until acknowledged.
+ *
+ * Only one message can be in progress: ERR_INPROGRESS is returned while the
+ * previous one (also httpd_ws_write_fragment()) is not completely queued.
+ * PING and Close may be sent in between. If the connection is closed with
+ * unacknowledged referenced data, httpd resets it instead of closing
+ * gracefully.
+ *
+ * @param pcb connection
+ * @param opcode WS_OPCODE_TEXT or WS_OPCODE_BIN
+ * @param p payload chain (tot_len may be 0)
+ * @return ERR_OK; ERR_MEM: no memory for the bookkeeping, nothing queued;
+ *         ERR_INPROGRESS; ERR_CLSD; ERR_CONN; ERR_ARG
+ */
+err_t
+httpd_ws_send_pbuf(struct altcp_pcb *pcb, u8_t opcode, struct pbuf *p)
+{
+  struct httpd_ws_conn *ws;
+  struct ws_hold *h;
+
+  LWIP_ASSERT_CORE_LOCKED();
+  if ((pcb == NULL) || (p == NULL) ||
+      ((opcode != WS_OPCODE_TEXT) && (opcode != WS_OPCODE_BIN))) {
+    return ERR_ARG;
+  }
+  ws = ws_find(pcb);
+  if (ws == NULL) {
+    return ERR_CONN;
+  }
+  if (ws->closing || ws->tx_broken) {
+    return ERR_CLSD;
+  }
+  if (ws->tx_frag_open || (ws->pend != NULL)) {
+    return ERR_INPROGRESS;
+  }
+  h = (struct ws_hold *)mem_malloc(sizeof(struct ws_hold));
+  if (h == NULL) {
+    return ERR_MEM;
+  }
+  h->next = NULL;
+  h->p = p;
+  h->end = 0;
+  h->complete = 0;
+  if (ws->hold_tail != NULL) {
+    ws->hold_tail->next = h;
+  } else {
+    ws->hold_head = h;
+  }
+  ws->hold_tail = h;
+  ws->pend = h;
+  ws->pend_off = 0;
+  ws->pend_opcode = opcode;
+  ws->pend_first = 1;
+  ws->tx_frag_open = 1;
+  ws_tx_pump(ws);
+  return ERR_OK;
+}
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
 
 static err_t
 ws_broadcast(const httpd_ws_handler_t *target, const u8_t *data, u32_t len, u8_t opcode)

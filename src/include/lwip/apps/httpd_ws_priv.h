@@ -86,6 +86,9 @@ err_t httpd_ws_recv(struct httpd_ws_conn *conn, struct pbuf *p);
 err_t httpd_ws_poll(struct httpd_ws_conn *conn);
 /** Sent data was acknowledged on an upgraded connection */
 void  httpd_ws_sent(struct httpd_ws_conn *conn, u16_t len);
+/** @return 1 if unacknowledged data references application pbufs (httpd must
+ * reset instead of closing gracefully, or the memory would be freed too early) */
+u8_t  httpd_ws_tx_busy(const struct httpd_ws_conn *conn);
 /** The connection is closed, reset or aborted: report and free the state */
 void  httpd_ws_free(struct httpd_ws_conn *conn);
 

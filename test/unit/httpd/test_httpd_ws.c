@@ -1215,6 +1215,224 @@ START_TEST(test_httpd_ws_plain_get)
 }
 END_TEST
 
+#if LWIP_HTTPD_WS_TX_PBUF
+static u8_t zc_data[12000];
+
+/* chain of PBUF_REF pbufs pointing into zc_data (no heap use) */
+static struct pbuf *
+zc_chain(int pieces, u16_t piece_len)
+{
+  struct pbuf *head = NULL;
+  int i;
+  for (i = 0; i < pieces; i++) {
+    struct pbuf *q = pbuf_alloc(PBUF_RAW, piece_len, PBUF_REF);
+    fail_unless(q != NULL);
+    q->payload = &zc_data[(u32_t)i * piece_len];
+    if (head == NULL) {
+      head = q;
+    } else {
+      pbuf_cat(head, q);
+    }
+  }
+  return head;
+}
+
+/* read the next message (all fragments) from the client; returns its length
+   or -1 and counts the frames */
+static int
+cl_message(struct ws_client *c, u8_t *out, u8_t *first_b0, int *frames)
+{
+  u8_t b0, tmp[WS_MSG_MAX + 100];
+  u32_t len, total = 0;
+  int n = 0;
+  for (;;) {
+    if (!cl_frame(c, &b0, tmp, &len)) {
+      return -1;
+    }
+    if (n == 0) {
+      *first_b0 = b0;
+    }
+    n++;
+    memcpy(&out[total], tmp, len);
+    total += len;
+    if (b0 & 0x80) {
+      break;
+    }
+  }
+  *frames = n;
+  return (int)total;
+}
+
+static void
+zc_fill(void)
+{
+  u32_t i;
+  for (i = 0; i < sizeof(zc_data); i++) {
+    zc_data[i] = (u8_t)(i * 13 + (i >> 8));
+  }
+}
+
+/* header copied, payload referenced; reference counts return after the ACK */
+START_TEST(test_httpd_ws_pbuf_tx_single)
+{
+  struct pbuf *p;
+  u8_t b0, pl[400];
+  u32_t len;
+  LWIP_UNUSED_ARG(_i);
+
+  zc_fill();
+  cl_connect(&cl1);
+  fail_unless(cl_upgrade(&cl1, "/flat"));
+  p = zc_chain(1, 300);
+  pbuf_ref(p); /* ours */
+  cl1.no_ack = 1;
+  fail_unless(httpd_ws_send_pbuf(ev.last_pcb, WS_OPCODE_BIN, p) == ERR_OK);
+  ws_pump();
+  fail_unless(p->ref == 2); /* still held for retransmission */
+  fail_unless(cl_frame(&cl1, &b0, pl, &len));
+  fail_unless((b0 == (0x80 | WS_OPCODE_BIN)) && (len == 300));
+  fail_unless(memcmp(pl, zc_data, 300) == 0);
+  cl1.no_ack = 0;
+  cl_input(&cl1, NULL, 0, TCP_ACK);
+  ws_pump();
+  fail_unless(p->ref == 1);
+  pbuf_free(p);
+  /* empty message */
+  p = pbuf_alloc(PBUF_RAW, 0, PBUF_REF);
+  fail_unless(httpd_ws_send_pbuf(ev.last_pcb, WS_OPCODE_TEXT, p) == ERR_OK);
+  ws_pump();
+  fail_unless(cl_frame(&cl1, &b0, pl, &len) && (b0 == (0x80 | WS_OPCODE_TEXT)) && (len == 0));
+  /* argument and state errors: ownership stays with the caller */
+  p = pbuf_alloc(PBUF_RAW, 0, PBUF_REF);
+  fail_unless(httpd_ws_send_pbuf(ev.last_pcb, WS_OPCODE_PING, p) == ERR_ARG);
+  fail_unless(httpd_ws_send_pbuf(NULL, WS_OPCODE_BIN, p) == ERR_ARG);
+  fail_unless(httpd_ws_close(ev.last_pcb, 1000, NULL, 0) == ERR_OK);
+  fail_unless(httpd_ws_send_pbuf(ev.last_pcb, WS_OPCODE_BIN, p) == ERR_CLSD);
+  fail_unless(p->ref == 1);
+  pbuf_free(p);
+}
+END_TEST
+
+START_TEST(test_httpd_ws_pbuf_tx_chain)
+{
+  struct pbuf *p, *q;
+  u8_t first, out[WS_MSG_MAX];
+  int frames = 0, n;
+  LWIP_UNUSED_ARG(_i);
+
+  zc_fill();
+  cl_connect(&cl1);
+  fail_unless(cl_upgrade(&cl1, "/flat"));
+  p = zc_chain(3, 700);
+  pbuf_ref(p);
+  fail_unless(httpd_ws_send_pbuf(ev.last_pcb, WS_OPCODE_TEXT, p) == ERR_OK);
+  ws_pump();
+  n = cl_message(&cl1, out, &first, &frames);
+  fail_unless((n == 2100) && (frames == 1) && (first == (0x80 | WS_OPCODE_TEXT)));
+  fail_unless(memcmp(out, zc_data, 2100) == 0);
+  /* everything acknowledged: only our reference is left on every pbuf */
+  fail_unless(p->ref == 1);
+  for (q = p->next; q != NULL; q = q->next) {
+    fail_unless(q->ref == 1);
+  }
+  pbuf_free(p);
+}
+END_TEST
+
+/* larger than send buffer and queue limit: several frames, resumed by acks */
+START_TEST(test_httpd_ws_pbuf_tx_large)
+{
+  struct pbuf *p;
+  u8_t first, b0, out[WS_MSG_MAX + 100], big[12000];
+  u32_t total = 0, len;
+  mem_size_t heap_before;
+  u32_t tx_before;
+  int frames = 0, nfr = 0;
+  LWIP_UNUSED_ARG(_i);
+
+  zc_fill();
+  cl_connect(&cl1);
+  fail_unless(cl_upgrade(&cl1, "/flat"));
+  p = zc_chain(4, 2500); /* 10000 bytes */
+  pbuf_ref(p);
+  /* the first frame (about 6 KByte) is queued in TCP by this call: copying
+     it would need that much heap in addition */
+  lwip_stats.mem.max = lwip_stats.mem.used;
+  tx_before = ws_txc.num_tx_bytes;
+  heap_before = lwip_stats.mem.used;
+  fail_unless(httpd_ws_send_pbuf(ev.last_pcb, WS_OPCODE_BIN, p) == ERR_OK);
+  /* the test netif keeps a copy of every transmitted packet on the heap and
+     the copied frame header gets an oversized pbuf (about one MSS) */
+  fail_unless((u32_t)(lwip_stats.mem.max - heap_before) < (ws_txc.num_tx_bytes - tx_before) + 3000);
+  fail_unless(httpd_ws_write(ev.last_pcb, (const u8_t *)"x", 1, WS_OPCODE_BIN) == ERR_INPROGRESS);
+  ws_pump();
+  /* collect all fragments */
+  first = 0;
+  for (;;) {
+    if (!cl_frame(&cl1, &b0, out, &len)) {
+      break;
+    }
+    if (nfr == 0) {
+      first = b0;
+    } else {
+      fail_unless((b0 & 0x0F) == WS_OPCODE_CONT);
+    }
+    memcpy(&big[total], out, len);
+    total += len;
+    nfr++;
+    frames = !!(b0 & 0x80);
+    if (frames) {
+      break;
+    }
+  }
+  fail_unless(frames == 1); /* last frame has FIN */
+  fail_unless(first == WS_OPCODE_BIN);
+  fail_unless(nfr > 1);
+  fail_unless(total == 10000);
+  fail_unless(memcmp(big, zc_data, 10000) == 0);
+  fail_unless(p->ref == 1);
+  fail_unless(httpd_ws_write(ev.last_pcb, (const u8_t *)"x", 1, WS_OPCODE_BIN) == ERR_OK);
+  pbuf_free(p);
+}
+END_TEST
+
+/* connection ends with data still queued: reset, no leak (teardown checks) */
+START_TEST(test_httpd_ws_pbuf_tx_close_with_queued)
+{
+  struct pbuf *p;
+  u8_t f[16];
+  u32_t n;
+  LWIP_UNUSED_ARG(_i);
+
+  zc_fill();
+  cl_connect(&cl1);
+  fail_unless(cl_upgrade(&cl1, "/flat"));
+  p = zc_chain(4, 2500);
+  pbuf_ref(p);
+  cl1.no_ack = 1;
+  fail_unless(httpd_ws_send_pbuf(ev.last_pcb, WS_OPCODE_BIN, p) == ERR_OK);
+  ws_pump();
+  fail_unless(p->ref == 2);
+  /* protocol error from the client: httpd fails the connection */
+  n = mk_frame(f, 0x80 | 0x03, "xy", 2, 0);
+  cl_send(&cl1, f, n);
+  fail_unless(cl1.got_rst);
+  fail_unless(ev.closes == 1);
+  fail_unless(p->ref == 1);
+  pbuf_free(p);
+
+  /* TCP reset by the peer with a message half sent */
+  cl_connect(&cl2);
+  fail_unless(cl_upgrade(&cl2, "/chain"));
+  p = zc_chain(4, 2500);
+  fail_unless(httpd_ws_send_pbuf(ev.last_pcb, WS_OPCODE_BIN, p) == ERR_OK);
+  cl2.no_ack = 1;
+  cl_input(&cl2, NULL, 0, TCP_RST | TCP_ACK);
+  fail_unless(ev.closes == 2);
+}
+END_TEST
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
+
 Suite *
 httpd_ws_suite(void)
 {
@@ -1244,6 +1462,12 @@ httpd_ws_suite(void)
     TESTFUNC(test_httpd_ws_broadcast),
     TESTFUNC(test_httpd_ws_cycles),
     TESTFUNC(test_httpd_ws_plain_get)
+#if LWIP_HTTPD_WS_TX_PBUF
+    , TESTFUNC(test_httpd_ws_pbuf_tx_single),
+    TESTFUNC(test_httpd_ws_pbuf_tx_chain),
+    TESTFUNC(test_httpd_ws_pbuf_tx_large),
+    TESTFUNC(test_httpd_ws_pbuf_tx_close_with_queued)
+#endif /* LWIP_HTTPD_WS_TX_PBUF */
   };
   return create_suite("HTTPD_WS", tests, sizeof(tests) / sizeof(testfunc), httpd_ws_setup, httpd_ws_teardown);
 }

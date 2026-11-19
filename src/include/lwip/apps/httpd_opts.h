@@ -362,6 +362,23 @@
 #define LWIP_HTTPD_WS_CLOSE_TIMEOUT_POLLS   2
 #endif
 
+/** Set this to 1 to enable httpd_ws_send_pbuf(): send a pbuf chain without
+ * copying the payload (the payload is referenced by TCP until it is
+ * acknowledged). Needs MEMP_NUM_PBUF and MEMP_NUM_TCP_SEG for about
+ * LWIP_HTTPD_WS_TX_PBUF_QUEUELEN / 2 segments per connection using it.
+ */
+#if !defined LWIP_HTTPD_WS_TX_PBUF || defined __DOXYGEN__
+#define LWIP_HTTPD_WS_TX_PBUF               0
+#endif
+
+/** Upper limit for the TCP send queue length (altcp_sndqueuelen() units) of a
+ * connection when httpd_ws_send_pbuf() queues referenced data. Every MSS-sized
+ * piece takes 2 units. Keeps the use of MEMP_PBUF and MEMP_TCP_SEG bounded;
+ * must not exceed TCP_SND_QUEUELEN. */
+#if !defined LWIP_HTTPD_WS_TX_PBUF_QUEUELEN || defined __DOXYGEN__
+#define LWIP_HTTPD_WS_TX_PBUF_QUEUELEN      16
+#endif
+
 /** Maximum length of "user:password" for httpd_ws_set_basic_auth(). */
 #if !defined LWIP_HTTPD_WS_BASIC_AUTH_MAX || defined __DOXYGEN__
 #define LWIP_HTTPD_WS_BASIC_AUTH_MAX        64
