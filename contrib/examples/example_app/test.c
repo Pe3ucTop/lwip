@@ -549,6 +549,7 @@ apps_init(void)
 #endif
 #if defined(LWIP_HTTPD_EXAMPLE_REST) && LWIP_HTTPD_EXAMPLE_REST
   rest_ex_init();
+#endif
 #if defined(LWIP_HTTPD_EXAMPLE_WEBSOCKET) && LWIP_HTTPD_EXAMPLE_WEBSOCKET
   websocket_ex_init();
 #endif

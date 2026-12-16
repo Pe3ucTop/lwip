@@ -8,6 +8,18 @@ HISTORY
 
   ++ New features:
 
+  2026-11-19: Maksims Matjakubovs
+  * httpd, contrib/addons/httpd_rest: with LWIP_HTTPD_CORS, status pages and REST
+    router responses carry "Access-Control-Allow-Origin" (never twice);
+    http_rest_route_find(); rest_example answers OPTIONS per route
+
+  2026-11-19: Maksims Matjakubovs
+  * httpd: add LWIP_HTTPD_SUPPORT_OPTIONS to answer OPTIONS requests (e.g. CORS
+    preflight) with "204 No Content" or an application hook
+    (httpd_set_options_hook()), and LWIP_HTTPD_CORS to add the CORS headers
+    (LWIP_HTTPD_CORS_ALLOW_ORIGIN/_METHODS/_HEADERS/_MAX_AGE) to that answer and
+    "Access-Control-Allow-Origin" to the headers httpd generates
+
   2026-11-12: Maksims Matjakubovs
   * etharp: add ETHARP_IGNORE_REQUESTS to suppress replies to ARP requests for
     our address (e.g. when the Ethernet controller answers ARP itself)
@@ -15,6 +27,8 @@ HISTORY
   2026-11-12: Maksims Matjakubovs
   * icmp: add LWIP_IGNORE_PING to not answer IPv4 ICMP echo requests and remove
     the echo reply code (e.g. when the Ethernet controller answers ping itself)
+
+  2026-11-12: Maksims Matjakubovs
   * httpd: add LWIP_HTTPD_CGI_DECODE_PARAMS to percent-decode CGI parameter
     names and values before they are passed to the CGI handlers
 
@@ -50,6 +64,8 @@ HISTORY
   2026-11-12: Maksims Matjakubovs
   * httpd: add LWIP_HTTPD_CUSTOM_FILE_PROVIDERS: several modules can provide
     custom files (fs_custom_provider_register()), asked before or after fsdata
+
+  2026-11-12: Maksims Matjakubovs
   * httpd: add a WebSocket (RFC 6455) server extension (LWIP_HTTPD_SUPPORT_WEBSOCKET,
     lwip/apps/httpd_ws.h), design after the httpd WebSocket support by
     Sakari Kapanen and lujji/esp-httpd
@@ -57,12 +73,6 @@ HISTORY
   2026-11-19: Maksims Matjakubovs
   * httpd_ws: add httpd_ws_send_pbuf() (LWIP_HTTPD_WS_TX_PBUF) to send a pbuf chain without
     copying the payload
-  2026-11-19: Maksims Matjakubovs
-  * httpd: add LWIP_HTTPD_SUPPORT_OPTIONS to answer OPTIONS requests (e.g. CORS
-    preflight) with "204 No Content" or an application hook
-    (httpd_set_options_hook()), and LWIP_HTTPD_CORS to add the CORS headers
-    (LWIP_HTTPD_CORS_ALLOW_ORIGIN/_METHODS/_HEADERS/_MAX_AGE) to that answer and
-    "Access-Control-Allow-Origin" to the headers httpd generates
 
   ++ Bugfixes:
 
