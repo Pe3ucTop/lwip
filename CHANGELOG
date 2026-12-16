@@ -50,6 +50,13 @@ HISTORY
   2026-11-12: Maksims Matjakubovs
   * httpd: add LWIP_HTTPD_CUSTOM_FILE_PROVIDERS: several modules can provide
     custom files (fs_custom_provider_register()), asked before or after fsdata
+  * httpd: add a WebSocket (RFC 6455) server extension (LWIP_HTTPD_SUPPORT_WEBSOCKET,
+    lwip/apps/httpd_ws.h), design after the httpd WebSocket support by
+    Sakari Kapanen and lujji/esp-httpd
+
+  2026-11-19: Maksims Matjakubovs
+  * httpd_ws: add httpd_ws_send_pbuf() (LWIP_HTTPD_WS_TX_PBUF) to send a pbuf chain without
+    copying the payload
 
   ++ Bugfixes:
 
